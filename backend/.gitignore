@@ -1,0 +1,10 @@
+node_modules
+.env
+uploads/**
+!uploads/images
+!uploads/documents
+!uploads/avatars
+!uploads/audio
+!uploads/**/.gitkeep
+dist
+*.log

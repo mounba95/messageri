@@ -1,0 +1,264 @@
+// Schéma Prisma - Messagerie interne de la Direction
+// Choix d'architecture : les groupes sont modélisés comme des Conversation
+// de type GROUP (au lieu d'une table Group séparée dupliquant la logique
+// de membres/messages). ConversationMember sert à la fois pour les
+// conversations privées (2 membres) et les groupes (N membres).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  DIRECTEUR
+  RESPONSABLE
+  AGENT
+}
+
+enum UserStatus {
+  ONLINE
+  OFFLINE
+}
+
+enum AccountStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum ConversationType {
+  PRIVATE
+  GROUP
+}
+
+enum MemberRole {
+  MEMBER
+  ADMIN
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  FILE
+  AUDIO
+  SYSTEM
+}
+
+enum NotificationType {
+  NEW_MESSAGE
+  MENTION
+  ADDED_TO_GROUP
+  REMOVED_FROM_GROUP
+  SYSTEM
+}
+
+model Service {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  direction String?
+  description String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users User[]
+
+  @@map("services")
+}
+
+model User {
+  id           String     @id @default(uuid())
+  matricule    String     @unique
+  firstName    String
+  lastName     String
+  email        String     @unique
+  phone        String?
+  password     String
+  avatar       String?
+  function     String?
+  direction    String?
+  role         Role       @default(AGENT)
+  status       UserStatus @default(OFFLINE)
+  lastSeen     DateTime?
+  isActive     Boolean    @default(true)
+  // PENDING = inscription libre en attente de validation admin (ne peut pas
+  // se connecter). APPROVED = compte utilisable (défaut pour les comptes
+  // créés par un admin). REJECTED = demande refusée.
+  accountStatus AccountStatus @default(APPROVED)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  serviceId String?
+  service   Service? @relation(fields: [serviceId], references: [id])
+
+  conversationMembers ConversationMember[]
+  sentMessages        Message[]             @relation("SentMessages")
+  reactions           MessageReaction[]
+  reads                MessageRead[]
+  deliveries           MessageDelivery[]
+  deletions            MessageDeletion[]
+  notifications        Notification[]
+  createdConversations Conversation[]        @relation("ConversationCreator")
+
+  @@map("users")
+}
+
+model Conversation {
+  id          String           @id @default(uuid())
+  type        ConversationType
+  name        String?
+  description String?
+  avatar      String?
+  createdById String?
+  createdBy   User?            @relation("ConversationCreator", fields: [createdById], references: [id])
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  members  ConversationMember[]
+  messages Message[]
+
+  @@map("conversations")
+}
+
+model ConversationMember {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           MemberRole   @default(MEMBER)
+  joinedAt       DateTime     @default(now())
+  lastReadAt     DateTime?
+  hasLeft        Boolean      @default(false)
+
+  @@unique([conversationId, userId])
+  @@map("conversation_members")
+}
+
+model Message {
+  id                  String      @id @default(uuid())
+  conversationId      String
+  conversation        Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId            String
+  sender              User        @relation("SentMessages", fields: [senderId], references: [id])
+  content             String?
+  type                MessageType @default(TEXT)
+  replyToId           String?
+  replyTo             Message?    @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  replies             Message[]   @relation("MessageReplies")
+  forwardedFromId     String?
+  forwardedFrom       Message?    @relation("MessageForwards", fields: [forwardedFromId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  forwards            Message[]   @relation("MessageForwards")
+  isEdited            Boolean     @default(false)
+  isDeletedForEveryone Boolean    @default(false)
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+
+  attachments Attachment[]
+  reactions   MessageReaction[]
+  reads       MessageRead[]
+  deliveries  MessageDelivery[]
+  deletions   MessageDeletion[]
+  notifications Notification[]
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+model Attachment {
+  id        String   @id @default(uuid())
+  messageId String
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  fileName  String
+  fileUrl   String
+  storageKey String?
+  mimeType  String
+  fileSize  Int
+  createdAt DateTime @default(now())
+
+  @@map("attachments")
+}
+
+model MessageReaction {
+  id        String   @id @default(uuid())
+  messageId String
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  emoji     String
+  createdAt DateTime @default(now())
+
+  @@unique([messageId, userId, emoji])
+  @@map("message_reactions")
+}
+
+model MessageRead {
+  id        String   @id @default(uuid())
+  messageId String
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  readAt    DateTime @default(now())
+
+  @@unique([messageId, userId])
+  @@map("message_reads")
+}
+
+// Coche simple (envoyé) / double grise (livré, pas encore lu) / double bleue
+// (lu) façon WhatsApp. "Livré" = le destinataire a reçu le message en temps
+// réel (en ligne) ou l'a récupéré en rechargeant la conversation.
+model MessageDelivery {
+  id          String   @id @default(uuid())
+  messageId   String
+  message     Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deliveredAt DateTime @default(now())
+
+  @@unique([messageId, userId])
+  @@map("message_deliveries")
+}
+
+// "Supprimer pour moi" : on masque le message pour un utilisateur donné
+// sans l'effacer pour les autres.
+model MessageDeletion {
+  id        String   @id @default(uuid())
+  messageId String
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([messageId, userId])
+  @@map("message_deletions")
+}
+
+model Notification {
+  id             String           @id @default(uuid())
+  userId         String
+  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type           NotificationType
+  content        String
+  conversationId String?
+  messageId      String?
+  message        Message?         @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  isRead         Boolean          @default(false)
+  createdAt      DateTime         @default(now())
+
+  @@map("notifications")
+}
+
+model AppSettings {
+  id                 String   @id @default("default")
+  maxFileSizeMb      Int      @default(20)
+  allowedFileTypes   String   @default("jpg,jpeg,png,webp,pdf,doc,docx,xls,xlsx,ppt,pptx,zip")
+  messageRetentionDays Int?
+  notificationsEnabled Boolean @default(true)
+  updatedAt          DateTime @updatedAt
+
+  @@map("app_settings")
+}
